@@ -40,25 +40,28 @@ impl NameArena {
 /// One entry in the blueprint — file or directory.
 /// Stores the NTFS file reference + parent reference so the tree can be
 /// rebuilt without any additional I/O.
+///
+/// Full paths are stored in a parallel `ScanIndex::paths` `Vec<String>` (same
+/// index as `ScanIndex::entries`) so that this struct stays pointer-free and
+/// compact: ~41 bytes instead of ~86 bytes (with String inline ptr on 64-bit).
+/// Access via `index.paths[entry_idx]` — always O(1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexEntry {
     /// NTFS file reference number (unique per volume).  0 if unavailable.
-    pub file_ref:   u64,
+    pub file_ref:    u64,
     /// Parent directory's file reference.  0 or 5 at root.
-    pub parent_ref: u64,
+    pub parent_ref:  u64,
     /// Size in bytes (0 for directories — cumulative size in `ScanIndex::dir_sizes`).
-    pub size:       u64,
+    pub size:        u64,
     /// Age of last modification in days.
-    pub age_days:   i64,
+    pub age_days:    i64,
     /// Byte offset of short name in NameArena.
     pub name_offset: u32,
     /// Byte length of short name in NameArena.
-    pub name_len:   u16,
+    pub name_len:    u16,
     /// Flags: bit 0 = is_dir, bit 1 = is_hidden, bit 2 = is_system.
-    pub flags:      u8,
-    /// Pre-computed full path (Drive:\path\to\file).  Stored here so the
-    /// junk scanner, duplicate finder, etc. don't have to re-walk parents.
-    pub full_path:  String,
+    pub flags:       u8,
+    pub _pad:        u8,
 }
 
 impl IndexEntry {
@@ -74,6 +77,9 @@ impl IndexEntry {
 pub struct ScanIndex {
     /// All entries (files + dirs) from the most recent scan.
     pub entries: Vec<IndexEntry>,
+    /// Full paths parallel to `entries` — `paths[i]` is the full path of `entries[i]`.
+    /// Stored separately so `IndexEntry` stays compact (~41 bytes, no heap ptr).
+    pub paths: Vec<String>,
     /// Short-name string pool.
     pub names: NameArena,
 
@@ -96,6 +102,19 @@ pub struct ScanIndex {
 
 impl ScanIndex {
     pub fn new() -> Self { Self::default() }
+
+    /// Push one entry + its full path atomically, keeping the two vecs in sync.
+    #[inline]
+    pub fn push_entry(&mut self, entry: IndexEntry, full_path: String) {
+        self.entries.push(entry);
+        self.paths.push(full_path);
+    }
+
+    /// O(1) full-path lookup by entry index.
+    #[inline]
+    pub fn path_of(&self, idx: usize) -> &str {
+        &self.paths[idx]
+    }
 
     /// Build secondary indices from `entries`.  Called once after scan.
     ///
@@ -199,8 +218,11 @@ impl ScanIndex {
 
     /// Return cumulative size of a directory by its full path.
     pub fn dir_size_by_path(&self, path: &str) -> u64 {
-        // Find the entry, look up its file_ref, then look up dir_sizes
-        if let Some(entry) = self.entries.iter().find(|e| e.is_dir() && e.full_path == path) {
+        // Find the entry by scanning the parallel paths vec, then look up dir_sizes
+        if let Some((idx, entry)) = self.entries.iter().enumerate()
+            .find(|(i, e)| e.is_dir() && self.paths[*i] == path)
+        {
+            let _ = idx; // idx used implicitly via the find closure
             return self.dir_sizes.get(&entry.file_ref).copied().unwrap_or(0);
         }
         0
@@ -209,14 +231,12 @@ impl ScanIndex {
     /// Return true if the index has entries and covers `root` (exactly or as a subpath).
     pub fn is_valid_for(&self, root: &str) -> bool {
         if self.entries.is_empty() { return false; }
-        // Exact match, or the scanned root is under the requested root (so we
-        // have entries for the requested root as a prefix).
         let root_lc = root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
         let self_lc = self.root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
         self_lc == root_lc
             || self_lc.starts_with(&root_lc)
-            || self.entries.iter().any(|e| {
-                e.full_path.to_ascii_lowercase().starts_with(&root_lc)
+            || self.paths.iter().any(|p| {
+                p.to_ascii_lowercase().starts_with(&root_lc)
             })
     }
 }

@@ -215,21 +215,40 @@ fn is_audio(path: &Path) -> bool {
 pub async fn scan_audio_duplicates(
     paths: Vec<String>,
     threshold: Option<f32>,
+    scan_index: tauri::State<'_, crate::models::SharedScanIndex>,
 ) -> Result<Vec<AudioDuplicatePair>, String> {
     let threshold = threshold.unwrap_or(8.0).clamp(0.0, 32.0);
 
-    // Collect audio file paths
-    let audio_paths: Vec<std::path::PathBuf> = paths
-        .iter()
-        .flat_map(|root| {
-            jwalk::WalkDir::new(root)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file() && is_audio(&e.path()))
-                .map(|e| e.path())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    // ── Fast path: query SharedScanIndex if it covers these paths ────────────
+    let audio_paths: Vec<std::path::PathBuf> = {
+        let index = scan_index.read().map_err(|e| e.to_string())?;
+        if paths.iter().any(|p| index.is_valid_for(p)) {
+            let root_lc: Vec<String> = paths.iter()
+                .map(|p| p.trim_end_matches(['\\', '/']).to_ascii_lowercase())
+                .collect();
+            index.entries.iter().enumerate()
+                .filter(|(i, e)| {
+                    if e.is_dir() { return false; }
+                    let p = &index.paths[*i];
+                    if !is_audio(std::path::Path::new(p)) { return false; }
+                    let p_lc = p.to_ascii_lowercase();
+                    root_lc.iter().any(|r| p_lc.starts_with(r.as_str()))
+                })
+                .map(|(i, _)| std::path::PathBuf::from(&index.paths[i]))
+                .collect()
+        } else {
+            paths.iter()
+                .flat_map(|root| {
+                    jwalk::WalkDir::new(root)
+                        .into_iter()
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.path().is_file() && is_audio(&e.path()))
+                        .map(|e| e.path())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+    };
 
     if audio_paths.len() < 2 {
         return Ok(vec![]);

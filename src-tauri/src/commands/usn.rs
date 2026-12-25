@@ -251,9 +251,17 @@ pub fn apply_usn_delta(
         let is_rename = change.reason.contains("renamed");
 
         if is_delete || is_rename {
-            // Remove stale entry
+            // Remove stale entry — drain both parallel vecs together
             let path_lc = change.path.to_ascii_lowercase();
-            index.entries.retain(|e| e.full_path.to_ascii_lowercase() != path_lc);
+            let mut i = 0;
+            while i < index.entries.len() {
+                if index.paths[i].to_ascii_lowercase() == path_lc {
+                    index.entries.remove(i);
+                    index.paths.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
             applied += 1;
         }
 
@@ -283,18 +291,29 @@ pub fn apply_usn_delta(
 
                 // Remove any existing entry with the same path first (idempotent)
                 let path_lc = change.path.to_ascii_lowercase();
-                index.entries.retain(|e| e.full_path.to_ascii_lowercase() != path_lc);
+                let mut i = 0;
+                while i < index.entries.len() {
+                    if index.paths[i].to_ascii_lowercase() == path_lc {
+                        index.entries.remove(i);
+                        index.paths.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
 
-                index.entries.push(IndexEntry {
-                    file_ref:    0,
-                    parent_ref:  0,
-                    size,
-                    age_days,
-                    name_offset,
-                    name_len,
-                    flags: if is_dir { 1 } else { 0 },
-                    full_path: change.path.clone(),
-                });
+                index.push_entry(
+                    IndexEntry {
+                        file_ref:    0,
+                        parent_ref:  0,
+                        size,
+                        age_days,
+                        name_offset,
+                        name_len,
+                        flags: if is_dir { 1 } else { 0 },
+                        _pad: 0,
+                    },
+                    change.path.clone(),
+                );
                 applied += 1;
             }
         }

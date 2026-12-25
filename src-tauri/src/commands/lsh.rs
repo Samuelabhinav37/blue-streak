@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use twox_hash::XxHash64;
 use std::hash::Hasher;
 
-use crate::models::{JunkCategory, JunkFile};
+use tauri::State;
+use crate::models::{JunkCategory, JunkFile, SharedScanIndex};
 
 /// Default Jaccard similarity threshold (0.0–1.0).
 /// 0.80 = at least 80% of 8 KiB blocks are shared → strong near-duplicate signal.
@@ -120,28 +121,48 @@ pub struct NearDuplicatePair {
 pub async fn scan_near_duplicates(
     paths: Vec<String>,
     threshold: Option<f32>,
+    scan_index: State<'_, SharedScanIndex>,
 ) -> Result<Vec<NearDuplicatePair>, String> {
     let threshold = threshold.unwrap_or(DEFAULT_JACCARD_THRESHOLD).clamp(0.0, 1.0);
 
     const MIN_SIZE: u64 =   4 * 1024;          // 4 KiB — too small to fingerprint
     const MAX_SIZE: u64 = 512 * 1024 * 1024;   // 512 MiB — use exact hash instead
 
-    // Collect candidate file paths
-    let candidates: Vec<std::path::PathBuf> = paths
-        .iter()
-        .flat_map(|root| {
-            jwalk::WalkDir::new(root)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    if !e.path().is_file() { return false; }
-                    let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    sz >= MIN_SIZE && sz <= MAX_SIZE
+    // ── Fast path: query SharedScanIndex if it covers these paths ────────────
+    let candidates: Vec<std::path::PathBuf> = {
+        let index = scan_index.read().map_err(|e| e.to_string())?;
+        if paths.iter().any(|p| index.is_valid_for(p)) {
+            // Pull file paths directly from the index — zero filesystem walk
+            let root_lc: Vec<String> = paths.iter()
+                .map(|p| p.trim_end_matches(['\\', '/']).to_ascii_lowercase())
+                .collect();
+            index.entries.iter().enumerate()
+                .filter(|(i, e)| {
+                    if e.is_dir() || e.size < MIN_SIZE || e.size > MAX_SIZE { return false; }
+                    let p = &index.paths[*i];
+                    let p_lc = p.to_ascii_lowercase();
+                    root_lc.iter().any(|r| p_lc.starts_with(r.as_str()))
                 })
-                .map(|e| e.path())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+                .map(|(i, _)| std::path::PathBuf::from(&index.paths[i]))
+                .collect()
+        } else {
+            // Index miss — fall back to filesystem walk
+            paths.iter()
+                .flat_map(|root| {
+                    jwalk::WalkDir::new(root)
+                        .into_iter()
+                        .filter_map(|e| e.ok())
+                        .filter(|e| {
+                            if !e.path().is_file() { return false; }
+                            let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                            sz >= MIN_SIZE && sz <= MAX_SIZE
+                        })
+                        .map(|e| e.path())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+    };
 
     if candidates.len() < 2 {
         return Ok(vec![]);

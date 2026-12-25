@@ -450,15 +450,16 @@ fn build_treemap_from_index(
     // value = (total_size_bytes, file_count)
     let mut child_map: HMap<String, (u64, u64)> = HMap::new();
 
-    for entry in &index.entries {
+    for (idx, entry) in index.entries.iter().enumerate() {
         if entry.is_dir() { continue; }
         if entry.size == 0 { continue; }
 
-        let path_lc = entry.full_path.to_ascii_lowercase();
+        let full_path = &index.paths[idx];
+        let path_lc = full_path.to_ascii_lowercase();
         if !path_lc.starts_with(&root_norm) { continue; }
 
         // Get the portion of the path after the root prefix
-        let rest = &entry.full_path[root_norm.len()..].trim_start_matches(['\\', '/']);
+        let rest = &full_path[root_norm.len()..].trim_start_matches(['\\', '/']);
         if rest.is_empty() { continue; }
 
         // Direct child = first path component after root
